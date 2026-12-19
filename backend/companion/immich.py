@@ -213,7 +213,8 @@ class ImmichAssetSearchPage(ImmichModel):
     """Asset portion of an Immich metadata search response."""
 
     count: int
-    total: int
+    # Immich 4 omits this deprecated field; pagination uses nextCursor.
+    total: int | None = None
     items: list[ImmichAsset]
     next_cursor: str | None = Field(default=None, alias="nextCursor")
     request_cursor: str | None = Field(default=None, exclude=True)
@@ -1012,8 +1013,14 @@ class ImmichApiClient:
             "PUT", "/api/tags/assets", operation="add tags to asset",
             json={"assetIds": [str(asset_id)], "tagIds": [str(tag_id) for tag_id in tag_ids]},
         )
-        if response.json().get("count") != len(tag_ids):
-            raise RuntimeError("Immich did not apply every Booru tag")
+        expected = {str(tag_id) for tag_id in tag_ids}
+        if response.json().get("count") != len(expected):
+            # v3 counts changed relationships; v4 counts changed assets.
+            # An idempotent request can also report zero on either version.
+            asset = await self.get_asset(asset_id)
+            present = {str(tag["id"]) for tag in asset.tags if "id" in tag}
+            if not expected.issubset(present):
+                raise RuntimeError("Immich did not apply every Booru tag")
 
     async def set_assets_archived(self, asset_ids: list[UUID], archived: bool) -> None:
         """Set archive visibility for a batch through Immich."""

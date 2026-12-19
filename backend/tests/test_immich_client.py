@@ -978,3 +978,78 @@ async def test_library_catalog_is_typed_and_uses_immich_api() -> None:
     assert libraries[0].id == library_id
     assert libraries[0].name == "External photos"
     assert libraries[0].asset_count == 25000
+
+
+@pytest.mark.asyncio
+async def test_cursor_search_accepts_immich_4_pages_without_total() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/api/search/metadata"
+        payload = json.loads(request.content)
+        assert "page" not in payload
+        if payload.get("cursor") is None:
+            return httpx.Response(200, json={"assets": {
+                "count": 1,
+                "items": [asset_payload(ASSET_ONE, "one.jpg")],
+                "nextCursor": "next",
+            }})
+        assert payload["cursor"] == "next"
+        return httpx.Response(200, json={"assets": {
+            "count": 1,
+            "items": [asset_payload(ASSET_TWO, "two.jpg")],
+            "nextCursor": None,
+        }})
+
+    client = ImmichApiClient(settings(), transport=httpx.MockTransport(handler))
+    try:
+        pages = [page async for _, page in client.iter_asset_pages(page_size=1)]
+    finally:
+        await client.aclose()
+
+    assert [page.items[0].id for page in pages] == [ASSET_ONE, ASSET_TWO]
+    assert all(page.total is None for page in pages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reported_count", "persisted", "succeeds", "expects_readback"),
+    [
+        (2, 2, True, False),  # Immich 3 counts tag relationships.
+        (1, 2, True, True),  # Immich 4 counts updated assets.
+        (0, 2, True, True),  # Idempotent request, tags already present.
+        (1, 1, False, True),  # A partial write remains an error.
+        (0, 0, False, True),  # No tags persisted: do not report success.
+    ],
+)
+async def test_bulk_tag_count_falls_back_to_membership(
+    reported_count: int, persisted: int, succeeds: bool, expects_readback: bool,
+) -> None:
+    tag_ids = [UUID("11111111-0000-4000-8000-000000000001"),
+               UUID("11111111-0000-4000-8000-000000000002")]
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        if request.method == "PUT":
+            assert request.url.path == "/api/tags/assets"
+            assert json.loads(request.content) == {
+                "assetIds": [str(ASSET_ONE)], "tagIds": [str(tag_id) for tag_id in tag_ids],
+            }
+            return httpx.Response(200, json={"count": reported_count})
+        assert request.method == "GET"
+        assert request.url.path == f"/api/assets/{ASSET_ONE}"
+        asset = asset_payload(ASSET_ONE, "one.jpg")
+        asset["tags"] = [{"id": str(tag_id)} for tag_id in tag_ids[:persisted]]
+        return httpx.Response(200, json=asset)
+
+    client = ImmichApiClient(settings(), transport=httpx.MockTransport(handler))
+    try:
+        if succeeds:
+            await client.add_tags_to_asset(ASSET_ONE, tag_ids)
+        else:
+            with pytest.raises(RuntimeError, match="Immich did not apply every Booru tag"):
+                await client.add_tags_to_asset(ASSET_ONE, tag_ids)
+    finally:
+        await client.aclose()
+
+    assert calls == (["PUT", "GET"] if expects_readback else ["PUT"])
